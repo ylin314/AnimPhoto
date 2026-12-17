@@ -55,6 +55,7 @@ class _ScanPageState extends State<ScanPage> with WidgetsBindingObserver {
   /// 扫描串行化：队列 + 在途/排队计数，防止并发扫描叠加进度计数。
   Future<void> _scanQueue = Future<void>.value();
   int _pendingScans = 0;
+  Future<List<LivePhotoEntry>>? _inFlight;
 
   @override
   void initState() {
@@ -82,11 +83,19 @@ class _ScanPageState extends State<ScanPage> with WidgetsBindingObserver {
 
   /// 提交一次扫描任务到串行队列；返回其结果（失败时抛出）。
   Future<List<LivePhotoEntry>> _runScan({required bool force}) {
+    final current = _inFlight;
+    if (!force && current != null) return current;
     _pendingScans++;
     final future = _scanQueue.then((_) => _doScan(force: force));
+    _inFlight = future;
+    void finish() {
+      _pendingScans--;
+      if (identical(_inFlight, future)) _inFlight = null;
+    }
+
     _scanQueue = future.then<void>(
-      (_) => _pendingScans--,
-      onError: (Object _) => _pendingScans--,
+      (_) => finish(),
+      onError: (Object _) => finish(),
     );
     return future;
   }
@@ -96,12 +105,23 @@ class _ScanPageState extends State<ScanPage> with WidgetsBindingObserver {
     try {
       final result = await GalleryScanner.scan(
         force: force,
+        onCached: (cached) {
+          if (!mounted || _entries != null) return;
+          setState(() {
+            _deviceBrand = cached.deviceBrand;
+            _entries = cached.entries;
+            _initialLoading = false;
+          });
+        },
+        onRestricted: () {
+          if (!mounted || _entries == null) return;
+          setState(() => _entries = null);
+        },
         onProgress: (progress) {
           _scanned = progress.scanned;
           _total = progress.total;
           _found = progress.found;
-          if (mounted &&
-              (progress.scanned == 0 || progress.scanned % 10 == 0)) {
+          if (mounted && _initialLoading) {
             setState(() {});
           }
         },
@@ -148,6 +168,7 @@ class _ScanPageState extends State<ScanPage> with WidgetsBindingObserver {
       }
     } catch (e) {
       if (mounted && notifyOnChange) {
+        if (_entries == null) setState(() => _error = e);
         _showSnack('刷新失败：$e');
       }
     }

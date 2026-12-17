@@ -10,6 +10,8 @@ class MediaItem {
     required this.path,
     required this.size,
     this.id = 0,
+    this.generation = 0,
+    this.displayName = '',
     this.added = 0,
     this.modified = 0,
     this.bucketId = '',
@@ -18,6 +20,47 @@ class MediaItem {
 
   final String path;
   final int size;
+  final int generation;
+  final String displayName;
+
+  String get cacheKey =>
+      path.isEmpty ? 'content://media/external/images/media/$id' : path;
+
+  MediaItem withPath(String localPath) => MediaItem(
+    path: localPath,
+    size: size,
+    generation: generation,
+    displayName: displayName,
+    id: id,
+    modified: modified,
+    added: added,
+    bucketId: bucketId,
+    bucketName: bucketName,
+  );
+
+  factory MediaItem.fromMap(Map<dynamic, dynamic> m) => MediaItem(
+    path: m['path'] as String,
+    size: (m['size'] as num).toInt(),
+    generation: (m['generation'] as num?)?.toInt() ?? 0,
+    displayName: m['name'] as String? ?? '',
+    id: (m['id'] as num?)?.toInt() ?? 0,
+    added: (m['added'] as num?)?.toInt() ?? 0,
+    modified: (m['modified'] as num?)?.toInt() ?? 0,
+    bucketId: m['bucketId'] as String? ?? '',
+    bucketName: m['bucketName'] as String? ?? '',
+  );
+
+  Map<String, Object> toMap() => {
+    'id': id,
+    'path': path,
+    'size': size,
+    'modified': modified,
+    'generation': generation,
+    'name': displayName,
+    'added': added,
+    'bucketId': bucketId,
+    'bucketName': bucketName,
+  };
 
   /// MediaStore `_ID`；0 表示未知（测试或非 Android 数据源）。
   final int id;
@@ -57,20 +100,29 @@ class MediaScanService {
   static Future<List<MediaItem>> scanImages() async {
     final raw =
         await _channel.invokeMethod<List<dynamic>>('scanImages') ?? const [];
-    return raw
-        .map((e) => (e as Map<dynamic, dynamic>))
-        .map(
-          (m) => MediaItem(
-            path: m['path'] as String,
-            size: (m['size'] as num).toInt(),
-            id: (m['id'] as num?)?.toInt() ?? 0,
-            added: (m['added'] as num?)?.toInt() ?? 0,
-            modified: (m['modified'] as num?)?.toInt() ?? 0,
-            bucketId: (m['bucketId'] as String?) ?? '',
-            bucketName: (m['bucketName'] as String?) ?? '',
-          ),
-        )
-        .toList();
+    return [for (final row in raw) MediaItem.fromMap(row as Map)];
+  }
+
+  static Future<({bool full, String? revision})> galleryState() async {
+    final state = await _channel.invokeMapMethod<String, dynamic>(
+      'galleryState',
+    );
+    return (
+      full: state?['full'] == true,
+      revision: state?['revision'] as String?,
+    );
+  }
+
+  static Future<String> materializeImage(
+    MediaItem media, {
+    required bool force,
+  }) async {
+    final path = await _channel.invokeMethod<String>('materializeImage', {
+      ...media.toMap(),
+      'force': force,
+    });
+    if (path == null || path.isEmpty) throw StateError('无法读取媒体文件');
+    return path;
   }
 
   /// 生成缩略图 JPEG 字节（最长边约 [max] 像素）。

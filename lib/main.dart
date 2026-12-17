@@ -4,7 +4,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'features/onboarding/intro_page.dart';
 import 'features/update/mandatory_update_page.dart';
-import 'features/update/update_check_failed_page.dart';
 import 'features/scan/scan_page.dart';
 import 'services/update_service.dart';
 import 'services/update_cleanup_service.dart';
@@ -58,84 +57,81 @@ class StartupGate extends StatefulWidget {
   State<StartupGate> createState() => _StartupGateState();
 }
 
-class _StartupGateState extends State<StartupGate> {
-  static const _minimumLoaderDuration = Duration(seconds: 1);
+class _StartupGateState extends State<StartupGate> with WidgetsBindingObserver {
   static const _updateCheckTimeout = Duration(seconds: 5);
 
   bool? _neverShow;
   AppUpdateInfo? _update;
-  Object? _updateError;
-  bool _checking = true;
+  bool _checking = false;
+  bool _retryOnResume = false;
 
   @override
   void initState() {
     super.initState();
-    _bootstrap();
+    WidgetsBinding.instance.addObserver(this);
+    _loadPreferences();
+    _checkUpdate();
   }
 
-  Future<void> _bootstrap() async {
-    if (mounted) {
-      setState(() {
-        _checking = true;
-        _update = null;
-        _updateError = null;
-      });
-    }
-    // 偏好读取、版本检查与最短展示时间并行进行。检查较快时等待页至少
-    // 保留 1 秒；检查较慢时则持续展示，直到成功或检查自身超时抛错。
-    final minimumVisible = Future<void>.delayed(_minimumLoaderDuration);
-    final cleanupFuture = UpdateCleanupService.run().catchError((error) {
-      // 本地清理失败不应阻断启动；未写入完成标记时，下次启动会自动重试。
-      log('版本更新本地数据清理失败（下次重试）：$error');
-    });
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
 
-    AppUpdateInfo? update;
-    Object? updateError;
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && _retryOnResume) _checkUpdate();
+  }
+
+  Future<void> _loadPreferences() async {
     try {
-      update = await widget.checkForUpdate().timeout(_updateCheckTimeout);
+      await UpdateCleanupService.run();
     } catch (error) {
-      updateError = error;
-      log('启动更新检查失败：$error');
+      log('版本更新本地数据清理失败（下次重试）：$error');
     }
-    await cleanupFuture;
     final prefs = await SharedPreferences.getInstance();
-    final never = prefs.getBool(kIntroNeverShowKey) ?? false;
-    await minimumVisible;
-
     if (mounted) {
-      setState(() {
-        _neverShow = never;
-        _update = update;
-        _updateError = updateError;
-        _checking = false;
-      });
+      setState(() => _neverShow = prefs.getBool(kIntroNeverShowKey) ?? false);
+    }
+  }
+
+  // 网络检查不占用本地相册的启动路径。发现强更时收回所有已打开的子页面。
+  Future<void> _checkUpdate() async {
+    if (_checking || _update != null) return;
+    _checking = true;
+    try {
+      final update = await widget.checkForUpdate().timeout(_updateCheckTimeout);
+      _retryOnResume = false;
+      if (update == null || !mounted) return;
+      ScaffoldMessenger.of(context).clearSnackBars();
+      Navigator.of(context).popUntil((route) => route.isFirst);
+      setState(() => _update = update);
+    } catch (error) {
+      if (!mounted) return;
+      log('检查更新失败：$error');
+      _retryOnResume = true;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: const Text('无法检查更新，仍可使用本地相册'),
+          action: SnackBarAction(label: '重试', onPressed: _checkUpdate),
+        ),
+      );
+    } finally {
+      _checking = false;
     }
   }
 
   void _enter(bool neverShow) {
-    Navigator.of(
-      context,
-    ).pushReplacement(MaterialPageRoute(builder: (_) => const ScanPage()));
+    // 保留 StartupGate，避免介绍页跳转后丢失还在进行中的检查。
+    setState(() => _neverShow = true);
   }
 
   @override
   Widget build(BuildContext context) {
-    if (_checking || _neverShow == null) {
-      // 启动时先完成版本检查，避免用户进入主流程后再被中断。
-      return const _WarmStartupLoader();
-    }
-    if (_update != null) {
-      return MandatoryUpdatePage(update: _update!);
-    }
-    if (_updateError != null) {
-      return UpdateCheckFailedPage(
-        errorText: _updateError.toString(),
-        onRetry: _bootstrap,
-      );
-    }
-    if (_neverShow!) {
-      return const ScanPage();
-    }
+    if (_update != null) return MandatoryUpdatePage(update: _update!);
+    if (_neverShow == null) return const _WarmStartupLoader();
+    if (_neverShow!) return const ScanPage();
     return IntroPage(onDone: _enter);
   }
 }

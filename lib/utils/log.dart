@@ -2,7 +2,6 @@
 /// （持久化，wireless/附加失败时仍可查看）。
 library;
 
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -36,15 +35,20 @@ void log(String message) {
   _append(line);
 }
 
+Future<void> _pending = Future<void>.value();
+
 void _append(String line) {
-  unawaited(_appendSafely(line));
+  _pending = _pending.then((_) => _appendSafely(line));
 }
+
+/// 读取、导出或清理日志前，先等待已提交的异步写入。
+Future<void> flushLog() => _pending;
 
 Future<void> _appendSafely(String line) async {
   try {
     final f = await _ensureLogFile();
     final now = DateTime.now().toIso8601String();
-    await f.writeAsString('$now $line\n', mode: FileMode.append, flush: true);
+    await f.writeAsString('$now $line\n', mode: FileMode.append);
   } catch (_) {
     // 忽略目录获取与日志写入失败。
   }
@@ -52,6 +56,7 @@ Future<void> _appendSafely(String line) async {
 
 /// 清空日志文件（调试用）。
 Future<void> clearLog() async {
+  await flushLog();
   try {
     final f = await _ensureLogFile();
     if (await f.exists()) {
@@ -62,6 +67,7 @@ Future<void> clearLog() async {
 
 /// 日志文件路径（Android 应用私有目录）。
 Future<String?> logFilePath() async {
+  await flushLog();
   try {
     final f = await _ensureLogFile();
     return f.path;

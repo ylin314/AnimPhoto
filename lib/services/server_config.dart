@@ -4,5 +4,5 @@ library;
 class ServerConfig {
   ServerConfig._();
 
-  static const String baseUrl = 'http://animphoto.ylin314.cn';
+  static const String baseUrl = 'https://animphoto.ylin314.cn';
 }

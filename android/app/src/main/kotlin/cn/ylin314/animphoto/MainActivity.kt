@@ -42,6 +42,25 @@ class MainActivity : FlutterActivity() {
                     "hasMediaPermission" -> result.success(hasMediaPermission())
                     "requestMediaPermissions" -> requestMediaPermissions(result)
                     "scanImages" -> thumbnailExecutor.execute { scanImages(result) }
+                    "galleryState" -> thumbnailExecutor.execute {
+                        val full = hasMediaPermission() && (Build.VERSION.SDK_INT < 34 ||
+                            checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED)
+                        val revision = if (full) galleryRevision() else null
+                        result.success(mapOf("full" to full, "revision" to revision))
+                    }
+                    "materializeImage" -> thumbnailExecutor.execute {
+                        try {
+                            val id = call.argument<Number>("id")!!.toLong()
+                            val size = call.argument<Number>("size")!!.toLong()
+                            val modified = call.argument<Number>("modified")!!.toLong()
+                            val generation = call.argument<Number>("generation")!!.toLong()
+                            val name = call.argument<String>("name").orEmpty()
+                            result.success(materializeImage(id, size, modified, generation, name,
+                                call.argument<Boolean>("force") == true))
+                        } catch (e: Exception) {
+                            result.error("IMAGE_UNAVAILABLE", e.message, null)
+                        }
+                    }
                     "getThumbnail" -> {
                         val path = call.argument<String>("path")
                         val max = call.argument<Int>("max") ?: 400
@@ -193,6 +212,22 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    // MediaStore 的代次只可在同一卷、同一数据库版本内比较。较老系统仍核对元数据。
+    private fun galleryRevision(): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        return try {
+            val volumes = MediaStore.getExternalVolumeNames(this).sorted()
+            if (volumes.isEmpty()) return null
+            volumes.joinToString("|") { volume ->
+                val version = checkNotNull(MediaStore.getVersion(this, volume))
+                val generation = MediaStore.getGeneration(this, volume)
+                "$volume:$version:$generation"
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun scanImages(result: MethodChannel.Result) {
         try {
             if (!hasMediaPermission()) {
@@ -209,7 +244,7 @@ class MainActivity : FlutterActivity() {
                 MediaStore.Images.Media.DATE_MODIFIED,
                 MediaStore.Images.Media.BUCKET_ID,
                 MediaStore.Images.Media.BUCKET_DISPLAY_NAME
-            )
+            ) + if (Build.VERSION.SDK_INT >= 30) arrayOf(MediaStore.MediaColumns.GENERATION_MODIFIED) else emptyArray<String>()
             val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC"
             contentResolver.query(
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
@@ -226,24 +261,18 @@ class MainActivity : FlutterActivity() {
                 val modifiedCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_MODIFIED)
                 val bucketIdCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_ID)
                 val bucketNameCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+                val genCol = if (Build.VERSION.SDK_INT >= 30) c.getColumnIndex(MediaStore.MediaColumns.GENERATION_MODIFIED) else -1
                 while (c.moveToNext()) {
                     val id = c.getLong(idCol)
                     val displayName = c.getString(nameCol) ?: "image_$id.jpg"
-                    val uri = ContentUris.withAppendedId(
-                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                        id
-                    )
-                    val path = resolveMediaPath(
-                        c.getString(dataCol),
-                        uri,
-                        c.getString(bucketIdCol),
-                        displayName
-                    ) ?: continue
+                    // 枚举阶段只读游标，命中缓存的普通照片无须 stat 或复制。
                     list.add(
                         mapOf(
                             "id" to id,
-                            "path" to path,
-                            "size" to File(path).length(),
+                            "name" to displayName,
+                            "path" to c.getString(dataCol).orEmpty(),
+                            "size" to c.getLong(sizeCol),
+                            "generation" to if (genCol >= 0) c.getLong(genCol) else 0L,
                             "added" to c.getLong(addedCol),
                             "modified" to c.getLong(modifiedCol),
                             "bucketId" to c.getString(bucketIdCol),
@@ -252,38 +281,34 @@ class MainActivity : FlutterActivity() {
                     )
                 }
             }
+                ?: throw IllegalStateException("媒体库查询失败")
             result.success(list)
         } catch (e: Exception) {
             result.error("SCAN_FAILED", e.message, null)
         }
     }
 
-    /**
-     * 优先使用 MediaStore.DATA；云媒体或受限媒体没有可读路径时，按相册+文件名
-     * 物化到应用缓存。
-     */
-    private fun resolveMediaPath(
-        dataPath: String?,
-        uri: Uri,
-        bucketId: String?,
-        displayName: String
-    ): String? {
-        if (!dataPath.isNullOrBlank()) {
-            val file = File(dataPath)
-            if (file.exists() && file.canRead()) return file.absolutePath
+    // 仅当 DATA 不存在或确实无法打开时按 URI 读取，复制成功后再原子替换。
+    private fun materializeImage(id: Long, size: Long, modified: Long, generation: Long,
+                                 name: String, force: Boolean): String {
+        check(hasMediaPermission() && id > 0)
+        val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+        val safeName = name.replace(Regex("""[\\/:*?"<>|]"""), "_")
+            .takeUnless { it.isBlank() || it == "." || it == ".." } ?: "image_$id.jpg"
+        val dir = File(cacheDir, "media_scan/${id}_${size}_${modified}_$generation").apply { mkdirs() }
+        val target = File(dir, safeName)
+        if (!force && size > 0 && (modified > 0 || generation > 0) && target.length() == size) {
+            return target.absolutePath
         }
-        return try {
-            val safeBucket = (bucketId ?: "root").replace(Regex("[^A-Za-z0-9_-]"), "_")
-            val safeName = displayName.replace(Regex("""[\\/:*?"<>|]"""), "_")
-            val directory = File(cacheDir, "media_scan").apply { mkdirs() }
-            val target = File(directory, "${safeBucket}_$safeName")
-            contentResolver.openInputStream(uri)?.use { input ->
-                target.outputStream().use { output -> input.copyTo(output) }
-            } ?: return null
-            target.absolutePath
-        } catch (e: Exception) {
-            e.printStackTrace()
-            null
+        val temp = File.createTempFile("copy-", ".part", dir)
+        try {
+            val input = checkNotNull(contentResolver.openInputStream(uri))
+            input.use { source -> temp.outputStream().use { source.copyTo(it, 1024 * 1024) } }
+            check(temp.length() > 0 && (size <= 0 || temp.length() == size)) { "媒体文件不完整" }
+            check(temp.renameTo(target)) { "无法保存媒体缓存" }
+            return target.absolutePath
+        } finally {
+            temp.delete()
         }
     }
 

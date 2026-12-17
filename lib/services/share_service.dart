@@ -4,6 +4,7 @@
 /// 避免把同一段视频重复上传。
 library;
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -124,7 +125,10 @@ class ShareService {
         );
         if (expiresAt.isAfter(now)) {
           _completed[record['key'] as String] = _CachedShare(
-            url: record['url'] as String,
+            url: (record['url'] as String).replaceFirst(
+              'http://${Uri.parse(baseUrl).host}/s/',
+              '$baseUrl/s/',
+            ),
             expiresAt: expiresAt,
           );
         }
@@ -189,9 +193,23 @@ class ShareService {
     final total = multipart.contentLength;
     log('请求 Content-Length: $total');
 
-    final client = HttpClient()..idleTimeout = const Duration(minutes: 2);
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 15);
+    // 限制的是连续无进展时间，不以整张照片的上传时长判定超时。
+    Timer? watchdog;
+    bool stalled = false;
+    void arm() {
+      watchdog?.cancel();
+      watchdog = Timer(const Duration(seconds: 60), () {
+        stalled = true;
+        client.close(force: true);
+      });
+    }
+
     try {
       final request = await client.postUrl(uri);
+      request.followRedirects = false;
+      arm();
       multipart.headers.forEach((headerName, value) {
         if (headerName.toLowerCase() != HttpHeaders.contentLengthHeader) {
           request.headers.set(headerName, value);
@@ -203,9 +221,10 @@ class ShareService {
       var sent = 0;
       var lastLoggedPct = -1;
       final progressStream = bodyStream.map((chunk) {
+        arm();
         sent += chunk.length;
         if (total > 0) {
-          onProgress((sent / total).clamp(0.0, 1.0));
+          onProgress((sent / total).clamp(0.0, 0.99));
         }
         final pct = total > 0 ? (sent * 100 / total).floor() : 0;
         if (pct >= lastLoggedPct + 10 || sent == total) {
@@ -218,16 +237,18 @@ class ShareService {
       // 一次性把流交给 HttpClient，由其合并写入；禁止逐块 await flush，
       // 否则每个 multipart 小块都会形成串行等待，移动网络下会极慢。
       await request.addStream(progressStream);
-      log('请求体发送完毕，等待服务器响应…');
-
+      arm();
       final response = await request.close();
       final body = await response.transform(utf8.decoder).join();
-      log('服务器响应: ${response.statusCode} body=$body');
+      if (response.statusCode == HttpStatus.requestEntityTooLarge) {
+        throw Exception('上传文件过大，请检查照片大小和服务器限制');
+      }
       if (response.statusCode != HttpStatus.ok) {
-        throw Exception('上传失败(${response.statusCode})：$body');
+        throw HttpException('上传失败（HTTP ${response.statusCode}）');
       }
       final json = jsonDecode(body) as Map<String, dynamic>;
       final id = json['id'] as String;
+      onProgress(1);
       final expiresAtMs = (json['expiresAt'] as num?)?.toInt();
       return _ShareUploadResult(
         url: '$baseUrl/s/$id',
@@ -236,9 +257,13 @@ class ShareService {
             : DateTime.fromMillisecondsSinceEpoch(expiresAtMs),
       );
     } catch (e) {
+      if (stalled || e is TimeoutException) {
+        throw TimeoutException('上传长时间没有进展，请检查网络并重试');
+      }
       log('上传异常: $e');
       rethrow;
     } finally {
+      watchdog?.cancel();
       client.close(force: true);
     }
   }
@@ -276,12 +301,15 @@ class ShareService {
   static Future<bool> _probeShare(String id) async {
     final uri = Uri.parse('$baseUrl/api/shares/$id');
     try {
-      final client = HttpClient()..idleTimeout = const Duration(seconds: 10);
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 4);
       try {
         final request = await client.headUrl(uri);
         // HEAD 更轻量；若服务端/反代不支持 HEAD，回退到 GET。
-        final response = await request.close();
-        await response.drain<void>();
+        final response = await request.close().timeout(
+          const Duration(seconds: 4),
+        );
+        await response.drain<void>().timeout(const Duration(seconds: 4));
         if (response.statusCode == HttpStatus.ok) return true;
         // 405 通常意味着 HEAD 被禁用，改用 GET 再探一次。
         if (response.statusCode == HttpStatus.methodNotAllowed) {
@@ -303,11 +331,13 @@ class ShareService {
 
   static Future<bool> _probeShareGet(String id) async {
     final uri = Uri.parse('$baseUrl/api/shares/$id');
-    final client = HttpClient()..idleTimeout = const Duration(seconds: 10);
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
     try {
       final request = await client.getUrl(uri);
-      final response = await request.close();
-      await response.drain<void>();
+      final response = await request.close().timeout(
+        const Duration(seconds: 4),
+      );
+      await response.drain<void>().timeout(const Duration(seconds: 4));
       return response.statusCode == HttpStatus.ok;
     } catch (e) {
       log('GET 探活分享失败: id=$id $e');
